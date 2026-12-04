@@ -31,6 +31,7 @@ class MainActivity : Activity() {
     private lateinit var content: LinearLayout
     private lateinit var wifi: WifiManager
     private val permissionRequest = 710
+    private var pendingScanMode = "normal"
     private val auditItems = listOf(
         "Router admin password changed from default",
         "WPA3-Personal enabled (or WPA2-AES if unavailable)",
@@ -92,6 +93,9 @@ class MainActivity : Activity() {
             "Password Security Audit" -> showPasswordAudit()
             "Penetration Testing" -> showPentestScope()
             "Wireless Monitoring" -> showWirelessStatus()
+            "Nmap" -> showLocalPortAudit()
+            "Kismet" -> requestChannelSurvey()
+            "Wireshark" -> openPcapPicker()
             "Security Reporting" -> showReport()
             else -> showLearningModule(name)
         }
@@ -129,6 +133,7 @@ class MainActivity : Activity() {
     }
 
     private fun requestScanPermission() {
+        pendingScanMode = "normal"
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             performWifiScan()
         } else {
@@ -146,6 +151,16 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun requestChannelSurvey() {
+        pendingScanMode = "channels"
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            performWifiScan()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION), permissionRequest)
+            output.text = "Channel survey needs Android Wi-Fi scan permission. It reads only scan results exposed by Android."
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun performWifiScan() {
         if (!wifi.isWifiEnabled) {
@@ -155,6 +170,20 @@ class MainActivity : Activity() {
         }
         val started = try { wifi.startScan() } catch (_: SecurityException) { false }
         val results = try { wifi.scanResults } catch (_: SecurityException) { emptyList() }
+        if (pendingScanMode == "channels") {
+            val grouped = results.groupBy { wifiChannel(it.frequency) }.toSortedMap()
+            val report = StringBuilder("KISMET-STYLE CHANNEL SURVEY\n\n")
+            if (grouped.isEmpty()) report.append("No scan results. Enable Location Services and try again later.")
+            else grouped.forEach { (channel, aps) ->
+                report.append("Channel ").append(channel).append(": ")
+                    .append(aps.size).append(" visible AP(s); strongest ")
+                    .append(aps.maxOf { it.level }).append(" dBm\n")
+            }
+            report.append("\nThis summarizes Android-provided scan results; it is not monitor-mode capture.")
+            output.text = report.toString()
+            pendingScanMode = "normal"
+            return
+        }
         val sb = StringBuilder("NEARBY WI-FI SCAN\n\n")
         if (results.isEmpty()) {
             sb.append("No scan results currently available. Android may throttle scans or require Location Services to be enabled. Try again later.")
@@ -279,13 +308,112 @@ class MainActivity : Activity() {
         addButton(content, "REFRESH WIRELESS STATUS") { showWirelessStatus() }
     }
 
+    private fun wifiChannel(freq: Int): Int = when {
+        freq == 2484 -> 14
+        freq in 2412..2472 -> (freq - 2407) / 5
+        freq in 5000..5895 -> (freq - 5000) / 5
+        freq in 5955..7115 -> (freq - 5950) / 5
+        else -> -1
+    }
+
+    private fun showLocalPortAudit() {
+        val ports = mutableListOf<String>()
+        listOf("/proc/net/tcp", "/proc/net/tcp6").forEach { path ->
+            try {
+                java.io.File(path).readLines().drop(1).forEach { line ->
+                    val cols = line.trim().split(Regex("\\s+"))
+                    if (cols.size > 3 && cols[3] == "0A") {
+                        val port = cols[1].substringAfterLast(':').toIntOrNull(16)
+                        if (port != null) ports.add("Local listening port $port")
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        val unique = ports.distinct()
+        output.text = "NMAP-STYLE LOCAL PORT INVENTORY\n\n" +
+            (if (unique.isEmpty()) "No readable listening sockets found; Android may restrict this information."
+            else unique.joinToString("\n")) +
+            "\n\nScope: this checks only listening sockets on this phone. It does not scan or probe another device."
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openPcapPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, 711)
+        output.text = "Choose an offline .pcap or .cap file that you own or are authorized to analyze. Only packet metadata counters will be shown."
+    }
+
+    @Deprecated("Deprecated API retained for broad device compatibility")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 711 && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: ByteArray(0)
+                output.text = summarizePcap(bytes)
+            } catch (e: Exception) {
+                output.text = "Could not read this capture file: " + (e.message ?: "unsupported file")
+            }
+        }
+    }
+
+    private fun pcapU32(b: ByteArray, offset: Int, little: Boolean): Long {
+        if (offset + 4 > b.size) return -1
+        val a = b[offset].toLong() and 255
+        val c = b[offset + 1].toLong() and 255
+        val d = b[offset + 2].toLong() and 255
+        val e = b[offset + 3].toLong() and 255
+        return if (little) a or (c shl 8) or (d shl 16) or (e shl 24)
+        else (a shl 24) or (c shl 16) or (d shl 8) or e
+    }
+
+    private fun summarizePcap(b: ByteArray): String {
+        if (b.size < 24) return "Invalid or incomplete PCAP file."
+        val magic = (0..3).joinToString("") { (b[it].toInt() and 255).toString(16).padStart(2, '0') }
+        val little = when (magic) {
+            "d4c3b2a1", "4d3cb2a1" -> true
+            "a1b2c3d4", "a1b23c4d" -> false
+            else -> return "Unsupported capture format. Select a classic PCAP file."
+        }
+        var offset = 24
+        var packets = 0
+        var ipv4 = 0
+        var tcp = 0
+        var udp = 0
+        var icmp = 0
+        var malformed = 0
+        while (offset + 16 <= b.size && packets < 200000) {
+            val captured = pcapU32(b, offset + 8, little).toInt()
+            offset += 16
+            if (captured < 0 || captured > b.size - offset) { malformed++; break }
+            if (captured >= 34 && (b[offset + 12].toInt() and 255) == 8 &&
+                (b[offset + 13].toInt() and 255) == 0) {
+                val ip = offset + 14
+                if (((b[ip].toInt() and 255) ushr 4) == 4) {
+                    ipv4++
+                    when (b[ip + 9].toInt() and 255) {
+                        6 -> tcp++
+                        17 -> udp++
+                        1 -> icmp++
+                    }
+                }
+            }
+            packets++
+            offset += captured
+        }
+        return "OFFLINE PCAP SUMMARY\n\nPackets read: $packets\nIPv4 frames: $ipv4\nTCP: $tcp\nUDP: $udp\nICMP: $icmp\nMalformed/truncated records: $malformed\n\nThis lightweight viewer counts headers only. It does not display payloads, decrypt traffic, or capture live network data."
+    }
+
     private fun showLearningModule(name: String) {
         val text = when (name) {
             "Linux" -> "LINUX SECURITY LEARNING\n\nLearn the terminal, files, permissions, processes and networking concepts. Safe local commands to study:\n• whoami — current account\n• uname -a — device/kernel details\n• ip addr — local interface information\n• ip route — routing table\n• ss -tuln — local listening sockets\n\nThese examples are for your own lab device."
-            "Wireshark" -> "WIRESHARK — PACKET ANALYSIS\n\nWireshark is a desktop packet analyzer. Learn packet headers, DNS, TCP handshakes and TLS metadata using offline sample captures or traffic you own. Android does not provide this app with unrestricted packet capture."
-            "Nmap" -> "NMAP — NETWORK DISCOVERY CONCEPTS\n\nLearn asset inventory, host discovery concepts, service identification and why written scope matters. This Android app does not run port scans or probe other devices."
-            "Kismet" -> "KISMET — WIRELESS OBSERVABILITY\n\nLearn how wireless sensors observe channel activity, access-point metadata and signal trends in an authorized lab. Full monitor-mode capture generally requires supported hardware and OS privileges not available to an ordinary Android app."
-            else -> "AIRCRACK-NG — WIRELESS SECURITY EDUCATION\n\nLearn Wi-Fi encryption standards, authentication design and defensive configuration. This app does not capture handshakes, crack keys or provide attack commands. Use official documentation and controlled training material."
+            "Wireshark" -> "Use IMPORT PCAP to inspect an offline capture file."
+            "Nmap" -> "Use the local port inventory to review listening ports on this phone only."
+            "Kismet" -> "Use the channel survey to group nearby access points by channel using Android scan results."
+            else -> "AIRCRACK-NG — DEFENSIVE WIFI PROFILE REVIEW\n\nReview the encryption type shown by Android and use Password Security Audit to test a sample passphrase locally. This app does not capture handshakes, crack keys or run attacks."
         }
         output.text = text
     }
